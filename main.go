@@ -12,7 +12,7 @@ import (
 )
 
 var (
-	version = "3.5.8"
+	version = "3.6.0"
 	log     = logrus.New()
 )
 

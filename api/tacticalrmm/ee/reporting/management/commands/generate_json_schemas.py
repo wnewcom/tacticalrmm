@@ -11,7 +11,10 @@ from django.apps import apps
 from django.conf import settings as djangosettings
 from django.core.management.base import BaseCommand
 
-from ...constants import REPORTING_MODELS
+from ee.reporting.constants import (
+    REPORTING_MODELS,
+    get_property_fields,
+)
 
 if TYPE_CHECKING:
     from django.db.models import Model
@@ -127,6 +130,14 @@ def generate_schema() -> None:
                         },
                     },
                     "order_by": {"type": "string", "enum": order_by},
+                    "properties": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "minimum": 1,
+                            "enum": get_property_fields(Model),
+                        },
+                    },
                 },
             }
         )

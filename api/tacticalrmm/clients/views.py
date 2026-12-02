@@ -16,7 +16,7 @@ from rest_framework.views import APIView
 from agents.models import Agent
 from core.utils import get_core_settings
 from tacticalrmm.helpers import notify_error
-from tacticalrmm.permissions import _has_perm_on_client, _has_perm_on_site
+from tacticalrmm.permissions import _has_partial_perm_on_client, _has_perm_on_site
 
 from .models import Client, ClientCustomField, Deployment, Site, SiteCustomField
 from .permissions import ClientsPerms, DeploymentPerms, SitesPerms
@@ -176,6 +176,9 @@ class GetUpdateDeleteClient(APIView):
         if agent_count > 0 and "move_to_site" in request.query_params.keys():
             agents = Agent.objects.filter(site__client=client)
             site = get_object_or_404(Site, pk=request.query_params["move_to_site"])
+            if not _has_perm_on_site(request.user, site.pk):
+                raise PermissionDenied()
+
             agents.update(site=site)
 
         elif agent_count > 0:
@@ -195,7 +198,9 @@ class GetAddSites(APIView):
         return Response(SiteSerializer(sites, many=True).data)
 
     def post(self, request):
-        if not _has_perm_on_client(request.user, request.data["site"]["client"]):
+        if not _has_partial_perm_on_client(
+            request.user, request.data["site"]["client"]
+        ):
             raise PermissionDenied()
 
         serializer = SiteSerializer(data=request.data["site"])
@@ -271,6 +276,9 @@ class GetUpdateDeleteSite(APIView):
         if agent_count > 0 and "move_to_site" in request.query_params.keys():
             agents = Agent.objects.filter(site=site)
             new_site = get_object_or_404(Site, pk=request.query_params["move_to_site"])
+            if not _has_perm_on_site(request.user, new_site.pk):
+                raise PermissionDenied()
+
             agents.update(site=new_site)
 
         elif agent_count > 0:

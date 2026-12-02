@@ -1,9 +1,21 @@
 from django.conf import settings
 from rest_framework import serializers
 
-from tacticalrmm.constants import ALL_TIMEZONES
+from tacticalrmm.constants import (
+    ALL_TIMEZONES,
+    TerminalShellChoices,
+)
 
-from .models import CodeSignToken, CoreSettings, CustomField, GlobalKVStore, URLAction
+from .models import (
+    CodeSignToken,
+    CoreSettings,
+    CustomField,
+    GlobalKVStore,
+    MonthlyType,
+    Schedule,
+    ScheduleType,
+    URLAction,
+)
 
 
 class HostedCoreMixin:
@@ -25,6 +37,31 @@ class CoreSettingsSerializer(HostedCoreMixin, serializers.ModelSerializer):
 
     def all_time_zones(self, obj):
         return ALL_TIMEZONES
+
+    def validate(self, attrs):
+        instance = getattr(self, "instance", None)
+
+        def get_value(key):
+            if key in attrs:
+                return attrs[key]
+            if instance:
+                return getattr(instance, key)
+            return None
+
+        def require_custom(selection_key, custom_key):
+            selection = get_value(selection_key)
+            custom_path = (get_value(custom_key) or "").strip()
+
+            if selection == TerminalShellChoices.CUSTOM and not custom_path:
+                raise serializers.ValidationError(
+                    {custom_key: "Custom shell path is required."}
+                )
+
+        require_custom("default_shell_windows", "default_shell_windows_custom")
+        require_custom("default_shell_linux", "default_shell_linux_custom")
+        require_custom("default_shell_darwin", "default_shell_darwin_custom")
+
+        return attrs
 
     class Meta:
         model = CoreSettings
@@ -59,4 +96,66 @@ class KeyStoreSerializer(serializers.ModelSerializer):
 class URLActionSerializer(serializers.ModelSerializer):
     class Meta:
         model = URLAction
+        fields = "__all__"
+
+
+class ScheduleSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Schedule
+        fields = "__all__"
+
+    def to_representation(self, instance):
+        # we only need to show data for the schedule type, so this function strips out irrelevant fields
+        # could have also done this on the frontend instead of here, but this is a bit cleaner
+        ret = super().to_representation(instance)
+
+        # need empty states so frontend doesn't break
+        empty_states = {
+            "run_time_weekdays": [],
+            "monthly_months_of_year": [],
+            "monthly_days_of_month": [],
+            "monthly_weeks_of_month": [],
+        }
+
+        if instance.schedule_type == ScheduleType.DAILY:
+            fields_to_clear = [
+                "run_time_weekdays",
+                "monthly_months_of_year",
+                "monthly_days_of_month",
+                "monthly_weeks_of_month",
+            ]
+            for field in fields_to_clear:
+                ret[field] = empty_states[field]
+
+        elif instance.schedule_type == ScheduleType.WEEKLY:
+            fields_to_clear = [
+                "monthly_months_of_year",
+                "monthly_days_of_month",
+                "monthly_weeks_of_month",
+            ]
+            for field in fields_to_clear:
+                ret[field] = empty_states[field]
+
+        elif instance.schedule_type == ScheduleType.MONTHLY:
+            if instance.monthly_type == MonthlyType.DAYS:
+                fields_to_clear = [
+                    "monthly_weeks_of_month",
+                    "run_time_weekdays",
+                ]
+                for field in fields_to_clear:
+                    ret[field] = empty_states[field]
+
+            elif instance.monthly_type == MonthlyType.WEEKS:
+                fields_to_clear = [
+                    "monthly_days_of_month",
+                ]
+                for field in fields_to_clear:
+                    ret[field] = empty_states[field]
+
+        return ret
+
+
+class ScheduleAuditSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Schedule
         fields = "__all__"

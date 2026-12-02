@@ -1,6 +1,8 @@
+import json
 from abc import abstractmethod
 from typing import TYPE_CHECKING, Any, Dict, Literal, Optional, Tuple, Union, cast
 
+from django.conf import settings
 from django.db import models
 
 from core.utils import get_core_settings
@@ -42,11 +44,31 @@ class AuditLog(models.Model):
         return f"{self.username} {self.action} {self.object_type}"
 
     def save(self, *args: Any, **kwargs: Any) -> None:
-        if not self.pk and self.message:
+        if not self.pk:
             # truncate message field if longer than 255 characters
-            self.message = (
-                (self.message[:253] + "..") if len(self.message) > 255 else self.message
-            )
+            if self.message:
+                self.message = (
+                    (self.message[:253] + "..")
+                    if len(self.message) > 255
+                    else self.message
+                )
+
+            max_bytes = getattr(
+                settings, "AUDIT_MAX_VALUE_BYTES", 512 * 2**10
+            )  # 512 KiB
+            for field in ("before_value", "after_value", "debug_info"):
+                value = getattr(self, field)
+                try:
+                    if len(json.dumps(value).encode("utf-8")) > max_bytes:
+                        setattr(
+                            self,
+                            field,
+                            {
+                                "error": "value too large to store in audit log. Check documentation for configuring AUDIT_MAX_VALUE_BYTES"
+                            },
+                        )
+                except Exception:
+                    setattr(self, field, {"error": "could not process audit value"})
 
         return super().save(*args, **kwargs)
 
@@ -60,7 +82,7 @@ class AuditLog(models.Model):
             agent_id=agent.agent_id,
             object_type=AuditObjType.AGENT,
             action=AuditActionType.REMOTE_SESSION,
-            message=f"{username} used Mesh Central to initiate a remote session to {agent.hostname}.",
+            message=f"{username} initiated a remote session to {agent.hostname}.",
             debug_info=debug_info,
         )
 
@@ -80,6 +102,45 @@ class AuditLog(models.Model):
             action=AuditActionType.EXEC_COMMAND,
             message=f"{username} issued {shell} command on {agent.hostname}.",
             after_value=cmd,
+            debug_info=debug_info,
+        )
+
+    @staticmethod
+    def audit_file_browser_action(
+        username: str,
+        agent: "Agent",
+        action: str,
+        operation: str,
+        paths: list[str],
+        debug_info: Dict[Any, Any] = {},
+        extra: Optional[Dict[Any, Any]] = None,
+    ) -> None:
+        """Record a file browser or file transfer action against an agent."""
+        safe_paths = [str(p) for p in paths if p]
+        preview = "; ".join(safe_paths[:2])
+        leftover = len(safe_paths) - 2
+        if leftover > 0:
+            preview = f"{preview} (+{leftover} more)"
+        if preview:
+            message = f"{username} {operation} on {agent.hostname}: {preview}"
+        else:
+            message = f"{username} {operation} on {agent.hostname}"
+
+        after_value: Dict[Any, Any] = {
+            "operation": operation,
+            "paths": safe_paths,
+        }
+        if extra:
+            after_value.update(extra)
+
+        AuditLog.objects.create(
+            username=username,
+            agent=agent.hostname,
+            agent_id=agent.agent_id,
+            object_type=AuditObjType.AGENT,
+            action=action,
+            message=message,
+            after_value=after_value,
             debug_info=debug_info,
         )
 

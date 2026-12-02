@@ -4,8 +4,11 @@ from pathlib import Path
 
 import psutil
 import requests
+import validators
 from cryptography import x509
 from django.conf import settings
+from django.core.cache import cache
+from django.db import IntegrityError
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone as djangotime
@@ -30,22 +33,35 @@ from core.utils import (
     token_is_valid,
 )
 from logs.models import AuditLog
-from tacticalrmm.constants import AuditActionType, PAStatus
+from tacticalrmm.constants import (
+    CELERY_HEARTBEAT_CACHE_KEY,
+    CELERY_HEARTBEAT_MAX_AGE,
+    AuditActionType,
+    PAStatus,
+)
 from tacticalrmm.helpers import get_certs, notify_error
 from tacticalrmm.logger import logger
 from tacticalrmm.permissions import (
     _has_perm_on_agent,
-    _has_perm_on_client,
+    _has_partial_perm_on_client,
     _has_perm_on_site,
 )
 
-from .models import CodeSignToken, CoreSettings, CustomField, GlobalKVStore, URLAction
+from .models import (
+    CodeSignToken,
+    CoreSettings,
+    CustomField,
+    GlobalKVStore,
+    Schedule,
+    URLAction,
+)
 from .permissions import (
     CodeSignPerms,
     CoreSettingsPerms,
     CustomFieldPerms,
     GlobalKeyStorePerms,
     RunServerScriptPerms,
+    SchedulePerms,
     ServerMaintPerms,
     URLActionPerms,
     WebTerminalPerms,
@@ -55,6 +71,7 @@ from .serializers import (
     CoreSettingsSerializer,
     CustomFieldSerializer,
     KeyStoreSerializer,
+    ScheduleSerializer,
     URLActionSerializer,
 )
 
@@ -70,15 +87,17 @@ class GetEditCoreSettings(APIView):
         data = request.data.copy()
 
         if getattr(settings, "HOSTED", False):
-            data.pop("mesh_site")
-            data.pop("mesh_token")
-            data.pop("mesh_username")
+            for i in ("mesh_site", "mesh_token", "mesh_username"):
+                data.pop(i, None)
+
             data["sync_mesh_with_trmm"] = True
             data["enable_server_scripts"] = False
             data["enable_server_webterminal"] = False
 
         coresettings = CoreSettings.objects.first()
-        serializer = CoreSettingsSerializer(instance=coresettings, data=data)
+        serializer = CoreSettingsSerializer(
+            instance=coresettings, data=data, partial=True
+        )
         serializer.is_valid(raise_exception=True)
         serializer.save()
         sync_mesh_perms_task.delay()
@@ -98,6 +117,7 @@ def version(request):
 
 
 @api_view()
+@permission_classes([IsAuthenticated, ServerMaintPerms])
 def clear_cache(request):
     from core.utils import clear_entire_cache
 
@@ -107,6 +127,9 @@ def clear_cache(request):
 
 @api_view()
 def dashboard_info(request):
+    if request.user.is_installer_user:
+        return notify_error("")
+
     from core.utils import token_is_expired
     from tacticalrmm.utils import get_latest_trmm_ver, runcmd_placeholder_text
 
@@ -266,10 +289,14 @@ class CodeSign(APIView):
     def patch(self, request):
         import requests
 
+        token = request.data["token"].strip().replace(" ", "").lower()
+        if not validators.uuid(token):
+            return notify_error("Invalid token format.")
+
         try:
             r = requests.post(
                 settings.CHECK_TOKEN_URL,
-                json={"token": request.data["token"], "api": settings.ALLOWED_HOSTS[0]},
+                json={"token": token, "api": settings.ALLOWED_HOSTS[0]},
                 headers={"Content-type": "application/json"},
                 timeout=15,
             )
@@ -281,11 +308,10 @@ class CodeSign(APIView):
         elif r.status_code == 200:
             t = CodeSignToken.objects.first()
             if t is None:
-                CodeSignToken.objects.create(token=request.data["token"])
+                CodeSignToken.objects.create(token=token)
             else:
-                serializer = CodeSignTokenSerializer(instance=t, data=request.data)
-                serializer.is_valid(raise_exception=True)
-                serializer.save()
+                t.token = token
+                t.save(update_fields=["token"])
             return Response("Token was saved")
 
         try:
@@ -402,7 +428,7 @@ class RunURLAction(APIView):
 
             instance = get_object_or_404(Site, pk=request.data["site"])
         elif "client" in request.data.keys():
-            if not _has_perm_on_client(request.user, request.data["client"]):
+            if not _has_partial_perm_on_client(request.user, request.data["client"]):
                 raise PermissionDenied()
 
             instance = get_object_or_404(Client, pk=request.data["client"])
@@ -464,7 +490,7 @@ class RunTestURLAction(APIView):
                 raise PermissionDenied()
 
         elif instance_type == "client":
-            if not _has_perm_on_client(request.user, instance_id):
+            if not _has_partial_perm_on_client(request.user, instance_id):
                 raise PermissionDenied()
 
         result, replaced_url, replaced_body = run_test_url_rest_action(
@@ -487,6 +513,46 @@ class RunTestURLAction(APIView):
         )
 
         return Response({"url": replaced_url, "result": result, "body": replaced_body})
+
+
+class GetAddSchedule(APIView):
+    permission_classes = [IsAuthenticated, SchedulePerms]
+
+    def get(self, request):
+        schedules = Schedule.objects.all()
+        return Response(ScheduleSerializer(schedules, many=True).data)
+
+    def post(self, request):
+        serializer = ScheduleSerializer(data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+
+        return Response(serializer.data)
+
+
+class UpdateDeleteSchedule(APIView):
+    permission_classes = [IsAuthenticated, SchedulePerms]
+
+    def put(self, request, pk):
+        schedule = get_object_or_404(Schedule, pk=pk)
+
+        serializer = ScheduleSerializer(
+            instance=schedule, data=request.data, partial=True
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+
+        return Response(serializer.data)
+
+    def delete(self, request, pk):
+        schedule = get_object_or_404(Schedule, pk=pk)
+
+        try:
+            schedule.delete()
+        except IntegrityError:
+            return notify_error("This schedule is currently in use.")
+
+        return Response(pk)
 
 
 class TestRunServerScript(APIView):
@@ -599,6 +665,16 @@ def status_v2(request):
         celery_queue_health = "unhealthy"
         logger.error(f"Error getting celery queue length: {e}")
 
+    # -1 means no heartbeat has ever been recorded or redis is unreachable
+    celery_heartbeat_age = -1
+    celery_heartbeat_health = "unhealthy"
+    with suppress(Exception):
+        last_heartbeat = cache.get(CELERY_HEARTBEAT_CACHE_KEY)
+        if last_heartbeat is not None:
+            celery_heartbeat_age = int(djangotime.now().timestamp()) - last_heartbeat
+            if celery_heartbeat_age <= CELERY_HEARTBEAT_MAX_AGE:
+                celery_heartbeat_health = "healthy"
+
     nats_std_port, nats_ws_port = get_nats_ports()
     mesh_port = getattr(settings, "MESH_PORT", 4430)
 
@@ -615,6 +691,8 @@ def status_v2(request):
         "redis_ping": redis_ping,
         "celery_queue_len": queue_len,
         "celery_queue_health": celery_queue_health,
+        "celery_heartbeat_age": celery_heartbeat_age,
+        "celery_heartbeat_health": celery_heartbeat_health,
         "nats_std_ping": localhost_port_is_open(nats_std_port),
         "nats_ws_ping": localhost_port_is_open(nats_ws_port),
         "mesh_ping": localhost_port_is_open(mesh_port),

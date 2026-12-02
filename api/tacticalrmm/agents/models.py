@@ -2,6 +2,7 @@ import asyncio
 import logging
 import random
 import re
+import uuid
 from collections import Counter
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Union, cast
@@ -9,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Union, ca
 import msgpack
 import nats
 import validators
+from channels.layers import get_channel_layer
 from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
 from django.core.cache import cache
@@ -18,8 +20,13 @@ from nats.errors import TimeoutError
 from packaging import version as pyver
 from packaging.version import Version as LooseVersion
 
-from agents.utils import get_agent_url
-from checks.models import CheckResult
+from agents.utils import (
+    calculate_agent_checks,
+    get_agent_url,
+    is_posix_abs_path,
+    is_windows_path,
+    strip_relation_caches_for_cache,
+)
 from core.models import TZ_CHOICES
 from core.utils import _b64_to_hex, get_core_settings, send_command_with_mesh
 from logs.models import BaseAuditModel, DebugLog, PendingAction
@@ -28,21 +35,27 @@ from tacticalrmm.constants import (
     AGENT_STATUS_ONLINE,
     AGENT_STATUS_OVERDUE,
     AGENT_TBL_PEND_ACTION_CNT_CACHE_PREFIX,
+    DARWIN_TOKENS,
+    LINUX_TOKENS,
     ONLINE_AGENTS,
+    WINDOWS_TOKENS,
     AgentHistoryType,
     AgentMonType,
     AgentPlat,
-    AlertSeverity,
-    CheckStatus,
-    CheckType,
+    AgentTerminalShellChoices,
     CustomFieldType,
     DebugLogType,
+    FileTransferOperation,
+    FileTransferConflictPolicy,
+    FileTransferStatus,
     GoArch,
     PAAction,
     PAStatus,
+    TerminalShellChoices,
 )
 from tacticalrmm.helpers import has_script_actions, has_webhook, setup_nats_options
 from tacticalrmm.models import PermissionQuerySet
+from tacticalrmm.nats_utils import nats_request
 
 if TYPE_CHECKING:
     from alerts.models import Alert, AlertTemplate
@@ -122,6 +135,18 @@ class Agent(BaseAuditModel):
         null=True,
         blank=True,
         on_delete=models.SET_NULL,
+    )
+
+    default_shell = models.CharField(
+        max_length=32,
+        choices=AgentTerminalShellChoices.choices,
+        default=AgentTerminalShellChoices.USE_GLOBAL,
+    )
+
+    default_shell_custom = models.CharField(
+        max_length=512,
+        blank=True,
+        default="",
     )
 
     def __str__(self) -> str:
@@ -240,48 +265,85 @@ class Agent(BaseAuditModel):
             return AGENT_STATUS_OFFLINE
 
     @property
+    def effective_default_shell(self) -> str:
+        """
+        Final shell string used to launch the real-time terminal.
+
+        Windows:
+          - "cmd" | "powershell" | absolute Windows path
+
+        Linux/macOS:
+          - "bash" | absolute POSIX path
+        """
+
+        def clean(v) -> str:
+            return (v or "").strip()
+
+        if self.default_shell == AgentTerminalShellChoices.CUSTOM:
+            v = clean(self.default_shell_custom)
+            if self.plat == AgentPlat.WINDOWS:
+                return v if (v and is_windows_path(v)) else "cmd"
+            if self.plat in {AgentPlat.LINUX, AgentPlat.DARWIN}:
+                return v if (v and is_posix_abs_path(v)) else "bash"
+            return "cmd"
+
+        if (
+            self.default_shell
+            and self.default_shell != AgentTerminalShellChoices.USE_GLOBAL
+        ):
+            # token override only (cmd/powershell/bash)
+            shell = clean(self.default_shell).lower()
+            if self.plat == AgentPlat.WINDOWS:
+                return shell if shell in WINDOWS_TOKENS else "cmd"
+            if self.plat == AgentPlat.LINUX:
+                return shell if shell in LINUX_TOKENS else "bash"
+            if self.plat == AgentPlat.DARWIN:
+                return shell if shell in DARWIN_TOKENS else "bash"
+            return "cmd"
+
+        try:
+            core = get_core_settings()
+        except Exception:
+            core = None
+
+        if not core:
+            return "cmd" if self.plat == AgentPlat.WINDOWS else "bash"
+
+        if self.plat == AgentPlat.WINDOWS:
+            if core.default_shell_windows == TerminalShellChoices.CUSTOM:
+                v = clean(core.default_shell_windows_custom)
+                return v if (v and is_windows_path(v)) else "cmd"
+            shell = clean(core.default_shell_windows).lower()
+            return shell if shell in WINDOWS_TOKENS else "cmd"
+
+        if self.plat == AgentPlat.LINUX:
+            if core.default_shell_linux == TerminalShellChoices.CUSTOM:
+                v = clean(core.default_shell_linux_custom)
+                return v if (v and is_posix_abs_path(v)) else "bash"
+            shell = clean(core.default_shell_linux).lower()
+            return shell if shell in LINUX_TOKENS else "bash"
+
+        if self.plat == AgentPlat.DARWIN:
+            if core.default_shell_darwin == TerminalShellChoices.CUSTOM:
+                v = clean(core.default_shell_darwin_custom)
+                return v if (v and is_posix_abs_path(v)) else "bash"
+            shell = clean(core.default_shell_darwin).lower()
+            return shell if shell in DARWIN_TOKENS else "bash"
+
+        return "cmd"
+
+    @property
+    def resolved_default_shell(self):
+        effective_shell = (self.effective_default_shell or "").strip().lower()
+        builtin_shells = {"cmd", "powershell", "bash"}
+        if effective_shell in builtin_shells:
+            return effective_shell
+
+        return "custom"
+
+    @property
     def checks(self) -> Dict[str, Any]:
-        total, passing, failing, warning, info = 0, 0, 0, 0, 0
-
-        for check in self.get_checks_with_policies(exclude_overridden=True):
-            total += 1
-            if (
-                not hasattr(check.check_result, "status")
-                or isinstance(check.check_result, CheckResult)
-                and check.check_result.status == CheckStatus.PASSING
-            ):
-                passing += 1
-            elif (
-                isinstance(check.check_result, CheckResult)
-                and check.check_result.status == CheckStatus.FAILING
-            ):
-                alert_severity = (
-                    check.check_result.alert_severity
-                    if check.check_type
-                    in (
-                        CheckType.MEMORY,
-                        CheckType.CPU_LOAD,
-                        CheckType.DISK_SPACE,
-                        CheckType.SCRIPT,
-                    )
-                    else check.alert_severity
-                )
-                if alert_severity == AlertSeverity.ERROR:
-                    failing += 1
-                elif alert_severity == AlertSeverity.WARNING:
-                    warning += 1
-                elif alert_severity == AlertSeverity.INFO:
-                    info += 1
-
-        ret = {
-            "total": total,
-            "passing": passing,
-            "failing": failing,
-            "warning": warning,
-            "info": info,
-            "has_failing_checks": failing > 0 or warning > 0,
-        }
-        return ret
+        return calculate_agent_checks(self)
 
     @property
     def pending_actions_count(self) -> int:
@@ -509,7 +571,7 @@ class Agent(BaseAuditModel):
 
         for task in tasks:
             for result in results:
-                if result.task.id == task.pk:
+                if result.task_id == task.pk:  # avoid n+1
                     task.task_result = result
                     break
 
@@ -520,7 +582,7 @@ class Agent(BaseAuditModel):
 
         for check in checks:
             for result in results:
-                if result.assigned_check.id == check.pk:
+                if result.assigned_check_id == check.pk:  # avoid n+1
                     check.check_result = result
                     break
 
@@ -528,6 +590,7 @@ class Agent(BaseAuditModel):
 
     def get_agent_policies(self) -> "Dict[str, Optional[Policy]]":
         from checks.models import Check
+        from clients.models import Client, Site
 
         site_policy = getattr(self.site, f"{self.monitoring_type}_policy", None)
         client_policy = getattr(self.client, f"{self.monitoring_type}_policy", None)
@@ -535,16 +598,19 @@ class Agent(BaseAuditModel):
             get_core_settings(), f"{self.monitoring_type}_policy", None
         )
 
-        # prefetch excluded objects on polices only if policy is not Non
+        # prefetch excluded objects on polices only if policy is not None
+        # exclusions are only ever checked by pk (is_agent_excluded), so don't
+        # load full rows; a policy with many excluded agents would otherwise
+        # drag every excluded agent's wmi_detail/services into memory
         models.prefetch_related_objects(
             [
                 policy
                 for policy in (self.policy, site_policy, client_policy, default_policy)
                 if policy
             ],
-            "excluded_agents",
-            "excluded_sites",
-            "excluded_clients",
+            models.Prefetch("excluded_agents", queryset=Agent.objects.only("pk")),
+            models.Prefetch("excluded_sites", queryset=Site.objects.only("pk")),
+            models.Prefetch("excluded_clients", queryset=Client.objects.only("pk")),
             models.Prefetch(
                 "policychecks", queryset=Check.objects.select_related("script")
             ),
@@ -831,7 +897,7 @@ class Agent(BaseAuditModel):
             self.agentchecks.update(overridden_by_policy=False)  # type: ignore
 
             # get agent checks based on policies
-            checks = Policy.get_policy_checks(self)
+            checks = strip_relation_caches_for_cache(Policy.get_policy_checks(self))
             cache.set(cache_key, checks, 600)
             return checks
 
@@ -853,7 +919,7 @@ class Agent(BaseAuditModel):
             return cached_tasks
         else:
             # get agent tasks based on policies
-            tasks = Policy.get_policy_tasks(self)
+            tasks = strip_relation_caches_for_cache(Policy.get_policy_tasks(self))
             cache.set(cache_key, tasks, 600)
             return tasks
 
@@ -868,8 +934,11 @@ class Agent(BaseAuditModel):
 
         if wait:
             try:
-                msg = await nc.request(
-                    self.agent_id, msgpack.dumps(data), timeout=timeout
+                msg = await nats_request(
+                    nc=nc,
+                    subject=self.agent_id,
+                    payload=msgpack.dumps(data),
+                    timeout=timeout,
                 )
             except TimeoutError:
                 ret = "timeout"
@@ -887,7 +956,124 @@ class Agent(BaseAuditModel):
             await nc.flush()
             await nc.close()
 
-    def recover(self, mode: str, mesh_uri: str, wait: bool = True) -> tuple[str, bool]:
+    async def nats_stream_cmd(
+        self,
+        data: dict,
+        timeout: int = 30,
+        stop_evt: asyncio.Event | None = None,
+        output_subject: str = "",
+        group: str = "",
+    ) -> None:
+        """
+        Publish a command to the agent's NATS subject and stream back line-by-line output.
+        Improvements:
+          - Robust error handling around publish/flush/subscribe (3)
+          - Properly cancel pending waiter after asyncio.wait (2)
+          - Structured logging instead of print (4)
+          - Accept non-string payloads (dict with {line, done, exit_code}) (5)
+          - Include cmd_id in WebSocket messages for frontend filtering (6)
+        """
+        opts = setup_nats_options()
+        channel_layer = get_channel_layer()
+        cmd_id = data.get("payload", {}).get("cmd_id", "")
+
+        try:
+            nc = await nats.connect(**opts)
+        except Exception as e:
+            logger.exception("NATS connect failed for agent %s", self.agent_id)
+            await channel_layer.group_send(
+                group,
+                {
+                    "type": "stream_output",
+                    "cmd_id": cmd_id,
+                    "output": f"[ERROR] Could not connect to NATS: {e}",
+                },
+            )
+            return
+
+        async def message_handler(msg):
+            try:
+                obj = msgpack.loads(msg.data)
+                payload: dict[str, object] = {"cmd_id": cmd_id}
+                if isinstance(obj, str):
+                    payload["output"] = obj
+                elif isinstance(obj, dict):
+                    if isinstance(obj.get("line"), str):
+                        payload["output"] = obj["line"]
+                    if obj.get("done") is True:
+                        payload["done"] = True
+                    if "exit_code" in obj:
+                        payload["exit_code"] = obj["exit_code"]
+                else:
+                    payload["output"] = str(obj)
+                await channel_layer.group_send(
+                    group, {"type": "stream_output", **payload}
+                )
+            except Exception as e:
+                logger.exception(
+                    "Error handling NATS message for agent %s", self.agent_id
+                )
+                await channel_layer.group_send(
+                    group,
+                    {
+                        "type": "stream_output",
+                        "cmd_id": cmd_id,
+                        "output": f"[ERROR] {e}",
+                    },
+                )
+
+        sub = None
+        try:
+            await nc.publish(self.agent_id, msgpack.dumps(data))
+            await nc.flush()
+            sub = await nc.subscribe(output_subject, cb=message_handler)
+        except Exception as e:
+            logger.exception(
+                "NATS publish/subscribe failed for agent %s", self.agent_id
+            )
+            await channel_layer.group_send(
+                group,
+                {
+                    "type": "stream_output",
+                    "cmd_id": cmd_id,
+                    "output": f"[ERROR] NATS publish/subscribe failed: {e}",
+                },
+            )
+            try:
+                await nc.close()
+            except Exception:
+                pass
+            return
+
+        try:
+            if stop_evt is None:
+                await asyncio.sleep(timeout)
+            else:
+                waiter_stop = asyncio.create_task(stop_evt.wait())
+                waiter_sleep = asyncio.create_task(asyncio.sleep(timeout))
+                done, pending = await asyncio.wait(
+                    {waiter_stop, waiter_sleep}, return_when=asyncio.FIRST_COMPLETED
+                )
+                for p in pending:
+                    p.cancel()
+        finally:
+            try:
+                if sub is not None:
+                    await sub.unsubscribe()
+            except Exception:
+                logger.debug(
+                    "NATS unsubscribe failed for agent %s", self.agent_id, exc_info=True
+                )
+            try:
+                await nc.close()
+            except Exception:
+                logger.debug(
+                    "NATS close failed for agent %s", self.agent_id, exc_info=True
+                )
+
+    def recover(
+        self, mode: str, mesh_uri: str, wait: bool = True, agent_url: str = ""
+    ) -> tuple[str, bool]:
         """
         Return type: tuple(message: str, error: bool)
         """
@@ -899,8 +1085,15 @@ class Agent(BaseAuditModel):
                 cmd = "launchctl kickstart -k system/tacticalagent"
                 shell = 3
             else:
-                cmd = "net stop tacticalrmm & taskkill /F /IM tacticalrmm.exe & net start tacticalrmm"
-                shell = 1
+                bin = f"tacticalagent-v{settings.LATEST_AGENT_VER}-{self.plat}-{self.goarch}.exe"
+                cmd = (
+                    f"$url='{agent_url}';"
+                    r"$destDir=Join-Path $env:ProgramData 'TacticalRMM';"
+                    f"$fileName='{bin}';"
+                    r"$fullPath=Join-Path $destDir $fileName;"
+                    r"Invoke-WebRequest -Uri $url -OutFile $fullPath; Start-Process -FilePath $fullPath -ArgumentList '/VERYSILENT' -Wait"
+                )
+                shell = 2
 
             asyncio.run(
                 send_command_with_mesh(cmd, mesh_uri, self.mesh_node_id, shell, 0)
@@ -910,7 +1103,7 @@ class Agent(BaseAuditModel):
         elif mode == "mesh":
             data = {"func": "recover", "payload": {"mode": mode}}
             if wait:
-                r = asyncio.run(self.nats_cmd(data, timeout=20))
+                r = asyncio.run(self.nats_cmd(data, timeout=60))
                 if r == "ok":
                     return "ok", False
                 else:
@@ -1140,3 +1333,56 @@ class AgentHistory(models.Model):
 
     def __str__(self) -> str:
         return f"{self.agent.hostname} - {self.type}"
+
+
+class FileTransferSession(models.Model):
+    session_id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    agent = models.ForeignKey(
+        Agent,
+        related_name="file_transfer_sessions",
+        on_delete=models.CASCADE,
+    )
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        related_name="file_transfer_sessions",
+        on_delete=models.CASCADE,
+    )
+    operation = models.CharField(
+        max_length=16,
+        choices=FileTransferOperation.choices,
+    )
+    status = models.CharField(
+        max_length=32,
+        choices=FileTransferStatus.choices,
+        default=FileTransferStatus.WAITING_FOR_AGENT,
+    )
+    destination_path = models.CharField(max_length=4096)
+    filename = models.CharField(max_length=255)
+    conflict_policy = models.CharField(
+        max_length=16,
+        choices=FileTransferConflictPolicy.choices,
+        default=FileTransferConflictPolicy.REPLACE,
+    )
+    total_size = models.BigIntegerField()
+    chunk_size = models.PositiveIntegerField()
+    committed_offset = models.BigIntegerField(default=0)
+    last_ack_at = models.DateTimeField(null=True, blank=True)
+    error_message = models.TextField(blank=True, default="")
+    is_archive = models.BooleanField(default=False)
+    warnings = models.TextField(blank=True, default="")
+    source_path = models.CharField(max_length=4096, blank=True, default="")
+    files_done = models.IntegerField(default=0)
+    files_total = models.IntegerField(default=0)
+    files_skipped = models.IntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    expires_at = models.DateTimeField()
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["agent", "status"]),
+            models.Index(fields=["expires_at"]),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.session_id} ({self.operation}/{self.status})"

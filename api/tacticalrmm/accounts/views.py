@@ -4,6 +4,8 @@ import pyotp
 from allauth.socialaccount.models import SocialAccount, SocialApp
 from django.conf import settings
 from django.contrib.auth import login
+from django.contrib.auth.validators import UnicodeUsernameValidator
+from django.core.exceptions import ValidationError
 from django.db import IntegrityError
 from django.shortcuts import get_object_or_404
 from django.utils import timezone as djangotime
@@ -24,6 +26,13 @@ from accounts.utils import is_root_user
 from core.tasks import sync_mesh_perms_task
 from logs.models import AuditLog
 from tacticalrmm.helpers import notify_error
+from tacticalrmm.mixins import GenericPermsViewMixin
+from tacticalrmm.throttles import (
+    CheckCredsDayThrottle,
+    CheckCredsMinThrottle,
+    LoginDayThrottle,
+    LoginMinThrottle,
+)
 from tacticalrmm.utils import get_core_settings
 
 from .models import APIKey, Role, User
@@ -45,6 +54,7 @@ from .serializers import (
 
 class CheckCredsV2(KnoxLoginView):
     permission_classes = (AllowAny,)
+    throttle_classes = [CheckCredsMinThrottle, CheckCredsDayThrottle]
 
     # restrict time on tokens issued by this view to 3 min
     def get_token_ttl(self):
@@ -81,6 +91,7 @@ class CheckCredsV2(KnoxLoginView):
 
 class LoginViewV2(KnoxLoginView):
     permission_classes = (AllowAny,)
+    throttle_classes = [LoginMinThrottle, LoginDayThrottle]
 
     def post(self, request, format=None):
         valid = False
@@ -243,6 +254,12 @@ class GetAddUsers(APIView):
 
     def post(self, request):
         # add new user
+        validate_username = UnicodeUsernameValidator()
+        try:
+            validate_username(request.data["username"])
+        except ValidationError as e:
+            return notify_error(str(e))
+
         try:
             user = User.objects.create_user(  # type: ignore
                 request.data["username"],
@@ -326,7 +343,7 @@ class UserActions(APIView):
         )
 
 
-class TOTPSetup(APIView):
+class TOTPSetup(GenericPermsViewMixin, APIView):
     # totp setup
     def post(self, request):
         user = request.user
@@ -339,7 +356,7 @@ class TOTPSetup(APIView):
         return Response(False)
 
 
-class UserUI(APIView):
+class UserUI(GenericPermsViewMixin, APIView):
     def patch(self, request):
         serializer = UserUISerializer(
             instance=request.user, data=request.data, partial=True
